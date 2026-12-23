@@ -149,7 +149,9 @@ class BaseChangeManager:
                         task.status = "done"
                     case "failed":
                         task.status = "failed"
-                        pyfwapiLog.warn(f"Move failed (fn:{task.change.asset_hrefs})")
+                        pyfwapiLog.warning(
+                            f"Move failed (fn:{task.change.asset_hrefs})"
+                        )
 
             if isinstance(task.change, UploadRequest):
                 r = await conn.GET(location)
@@ -159,7 +161,7 @@ class BaseChangeManager:
                         task.status = "done"
                     case "failed":
                         task.status = "failed"
-                        pyfwapiLog.warn(f"Upload failed (fn:{task.change.filename})")
+                        pyfwapiLog.warning(f"Upload failed (fn:{task.change.filename})")
 
         async def _check_bounded(task: ChangeTask):
             async with self._task_semaphore:
