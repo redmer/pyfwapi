@@ -32,6 +32,13 @@ BACKOFF_MAX_SECONDS = 16.0
 # The server caps search results at this many assets.
 SEARCH_RESULT_LIMIT = 10_000
 
+# Restart seek windows before deep pagination becomes unreliable.
+SEEK_WINDOW_RESTART_THRESHOLD = 6_000
+
+
+def _minute(ts: str | None) -> str:
+    return ts[:16] if ts is not None else ""
+
 
 def _backoff_delay(attempt: int) -> float:
     """Exponential backoff with jitter: ~1s, 2s, 4s, 8s, 16s."""
@@ -264,12 +271,14 @@ class APIConnection:
             path: the resource endpoint, starting with /
             type: the response JSON type (APIResponse)
             headers: arbitrary HTTP headers for this request
-            seek: work around the server's 10k search-result cap. When a window
-                is exhausted at the cap, restart the search narrowed with `mtf`
-                (modified from) set to the last seen modification time. Requires
-                ascending modification order (`;o=+`) and items exposing
-                `href`/`modified` (i.e. Assets). Boundary assets may repeat
-                (`mtf` is inclusive, minute precision), so assets are deduped per href.
+            seek: work around the server's 10k search-result cap. Restart a
+                window at the cap, or after 6,000 items once the modification
+                time advances, narrowing the search with `mtf` (modified from).
+                Early restarts use the preceding distinct modification time for
+                overlap. Requires ascending modification order (`;o=+`) and items
+                exposing `href`/`modified` (i.e. Assets). Boundary assets may
+                repeat (`mtf` is inclusive, minute precision), so assets are
+                deduped per href.
         """
         last_modified: str | None = None
         seen_hrefs: set[str] = set()
@@ -282,6 +291,10 @@ class APIConnection:
 
             raw = 0
             yielded = 0
+            restart_early = False
+            window_start = last_modified
+            latest_modified = last_modified
+            previous_modified: str | None = None
             page_url: str | None = url
             while page_url:
                 full_results = await self.GET(page_url, headers=headers)
@@ -299,15 +312,30 @@ class APIConnection:
                     if seek:
                         modified = getattr(item, "modified", None)
                         if modified is not None:
-                            last_modified = modified.astimezone(UTC).strftime(
+                            timestamp = modified.astimezone(UTC).strftime(
                                 "%Y-%m-%dT%H:%M:%SZ"
                             )
+                            if latest_modified is None or timestamp > latest_modified:
+                                previous_modified = latest_modified
+                                latest_modified = timestamp
                         href: str = item.href  # type: ignore[attr-defined]
                         if href in seen_hrefs:
                             continue
                         seen_hrefs.add(href)
+                        if (
+                            raw >= SEEK_WINDOW_RESTART_THRESHOLD
+                            and previous_modified is not None
+                            and _minute(latest_modified) > _minute(window_start)
+                        ):
+                            restart_early = True
                     yield item
                     yielded += 1
+
+                    if restart_early:
+                        break
+
+                if restart_early:
+                    break
 
                 paging = page.get("paging", {})
                 if paging:
@@ -315,11 +343,28 @@ class APIConnection:
                 else:
                     page_url = None
 
-            # Stop when a window made no progress (all results were duplicates,
-            # e.g. >10k assets share the boundary timestamp) or when the window
-            # was not capped by the server, meaning the results are exhausted.
-            if not seek or yielded == 0 or raw < SEARCH_RESULT_LIMIT:
+            if not seek or yielded == 0:
                 break
+
+            if restart_early:
+                # The preceding timestamp overlaps the previous window. If it
+                # cannot advance the cursor at minute precision, use the latest
+                # timestamp instead.
+                next_mtf = previous_modified or latest_modified
+                if _minute(next_mtf) <= _minute(window_start):
+                    next_mtf = latest_modified
+                if _minute(next_mtf) > _minute(window_start):
+                    last_modified = next_mtf
+                    continue
+
+            if raw < SEARCH_RESULT_LIMIT:
+                break
+
+            # A capped window must advance its cursor at minute precision;
+            # otherwise another request would return the same results.
+            if _minute(latest_modified) <= _minute(window_start):
+                break
+            last_modified = latest_modified
 
     async def retrying(
         self, path: str, *, retries: int | None = None, delay: float | None = None
