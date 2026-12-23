@@ -1,6 +1,6 @@
 [project]
 name = "pyfwapi"
-version = "0.5.2"
+version = "0.5.3"
 description = "Work with the Fotoware API in Python"
 license = "mpl-2.0"
 readme = "README.md"
